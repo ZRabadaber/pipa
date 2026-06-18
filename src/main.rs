@@ -20,6 +20,8 @@ struct Project {
 #[allow(dead_code)]
 struct Pipeline {
     id: u64,
+    #[serde(rename = "ref")]
+    ref_name: String,
     status: String,
     #[serde(rename = "web_url")]
     web_url: String,
@@ -188,10 +190,10 @@ async fn main() {
                 Ok(Some(pipeline)) => {
                     let status = colorize_status(&pipeline.status);
                     let line = format!(
-                        "  {} — {} ({}) {} {}",
+                        "  {} — {} {} {} {}",
                         project.path_with_namespace,
+                        pipeline.ref_name.magenta(),
                         status,
-                        pipeline.status,
                         format_date(&pipeline.updated_at).dimmed(),
                         format!("[{}]", pipeline.web_url).dimmed()
                     );
