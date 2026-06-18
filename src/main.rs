@@ -2,6 +2,8 @@ use chrono::{DateTime, Local, Utc};
 use colored::*;
 use serde::Deserialize;
 use std::env;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 /// Проект GitLab (упрощённая модель)
 #[derive(Deserialize, Debug)]
@@ -120,12 +122,19 @@ fn format_date(dt: &DateTime<Utc>) -> String {
 
 #[tokio::main]
 async fn main() {
-    // Загружаем переменные из .env (рядом с исполняемым файлом)
+    // Загружаем переменные из .env
+    // 1. Сначала ищем рядом с исполняемым файлом
+    // 2. Если не найден — ищем в текущей директории и выше
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_default();
-    dotenvy::from_path(exe_dir.join(".env")).ok();
+    let env_path = exe_dir.join(".env");
+    if env_path.exists() {
+        dotenvy::from_path(&env_path).ok();
+    } else {
+        dotenvy::dotenv().ok();
+    }
 
     let host = env::var("GITLAB_HOST").unwrap_or_else(|_| {
         eprintln!("{}", "Не задана переменная GITLAB_HOST в .env".red());
@@ -137,7 +146,12 @@ async fn main() {
         std::process::exit(1);
     });
 
-    let client = GitLabClient::new(host, token);
+    let client = Arc::new(GitLabClient::new(host, token));
+
+    let max_threads: usize = env::var("GITLAB_MAX_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10);
 
     // Этап 1: получаем все проекты
     println!("{}", "=== Получение списка проектов ===".cyan().bold());
@@ -155,33 +169,51 @@ async fn main() {
         projects.len()
     );
 
-    // Этап 2: по каждому проекту получаем последний pipeline
+    // Этап 2: по каждому проекту получаем последний pipeline (параллельно)
     println!(
         "{}",
         "=== Состояние последних пайплайнов ===".cyan().bold()
     );
 
-    for project in &projects {
-        match client.get_latest_pipeline(project.id).await {
-            Ok(Some(pipeline)) => {
-                let status = colorize_status(&pipeline.status);
-                println!(
-                    "  {} — {} ({}) {} {}",
-                    project.path_with_namespace.white(),
-                    status,
-                    pipeline.status,
-                    format_date(&pipeline.updated_at).dimmed(),
-                    format!("[{}]", pipeline.web_url).dimmed()
-                );
+    let semaphore = Arc::new(Semaphore::new(max_threads));
+    let mut handles = Vec::new();
+
+    for project in projects {
+        let client = Arc::clone(&client);
+        let semaphore = Arc::clone(&semaphore);
+
+        let handle = tokio::spawn(async move {
+            let _permit = semaphore.acquire().await;
+            match client.get_latest_pipeline(project.id).await {
+                Ok(Some(pipeline)) => {
+                    let status = colorize_status(&pipeline.status);
+                    let line = format!(
+                        "  {} — {} ({}) {} {}",
+                        project.path_with_namespace,
+                        status,
+                        pipeline.status,
+                        format_date(&pipeline.updated_at).dimmed(),
+                        format!("[{}]", pipeline.web_url).dimmed()
+                    );
+                    Some(line)
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    let line = format!(
+                        "  {} — {}",
+                        project.path_with_namespace,
+                        format!("ошибка: {}", e).red()
+                    );
+                    Some(line)
+                }
             }
-            Ok(None) => {}
-            Err(e) => {
-                println!(
-                    "  {} — {}",
-                    project.path_with_namespace.white(),
-                    format!("ошибка: {}", e).red()
-                );
-            }
+        });
+        handles.push(handle);
+    }
+
+    for handle in handles {
+        if let Ok(Some(line)) = handle.await {
+            println!("{}", line);
         }
     }
 }
