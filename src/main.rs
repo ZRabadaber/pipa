@@ -187,35 +187,70 @@ async fn main() {
         let handle = tokio::spawn(async move {
             let _permit = semaphore.acquire().await;
             match client.get_latest_pipeline(project.id).await {
-                Ok(Some(pipeline)) => {
-                    let status = colorize_status(&pipeline.status);
-                    let line = format!(
-                        "  {} — {} {} {} {}",
-                        project.path_with_namespace,
-                        pipeline.ref_name.magenta(),
-                        status,
-                        format_date(&pipeline.updated_at).dimmed(),
-                        format!("[{}]", pipeline.web_url).dimmed()
-                    );
-                    Some(line)
-                }
+                Ok(Some(pipeline)) => Some((
+                    project.path_with_namespace,
+                    pipeline.ref_name,
+                    pipeline.status,
+                    format_date(&pipeline.updated_at),
+                    pipeline.web_url,
+                )),
                 Ok(None) => None,
-                Err(e) => {
-                    let line = format!(
-                        "  {} — {}",
-                        project.path_with_namespace,
-                        format!("ошибка: {}", e).red()
-                    );
-                    Some(line)
-                }
+                Err(e) => Some((
+                    project.path_with_namespace,
+                    String::new(),
+                    format!("ошибка: {}", e),
+                    String::new(),
+                    String::new(),
+                )),
             }
         });
         handles.push(handle);
     }
 
+    // Собираем результаты и отбрасываем None (нет пайплайнов)
+    let mut results: Vec<(String, String, String, String, String)> = Vec::new();
     for handle in handles {
-        if let Ok(Some(line)) = handle.await {
-            println!("{}", line);
+        if let Ok(Some(data)) = handle.await {
+            results.push(data);
+        }
+    }
+
+    // Вычисляем максимальные ширины колонок name, ref и status
+    let max_name_width = results
+        .iter()
+        .map(|(n, _, _, _, _)| n.len())
+        .max()
+        .unwrap_or(0);
+    let max_ref_width = results
+        .iter()
+        .map(|(_, r, _, _, _)| r.len())
+        .max()
+        .unwrap_or(0);
+    let max_status_width = results
+        .iter()
+        .map(|(_, _, s, _, _)| s.len())
+        .max()
+        .unwrap_or(0);
+
+    // Выводим с выравниванием
+    for (name, ref_name, status, date, url) in &results {
+        if status.starts_with("ошибка") {
+            let pad_name = " ".repeat(max_name_width.saturating_sub(name.len()));
+            println!("  {}{} — {}", name.white(), pad_name, status.red());
+        } else {
+            let pad_name = " ".repeat(max_name_width.saturating_sub(name.len()));
+            let pad_ref = " ".repeat(max_ref_width.saturating_sub(ref_name.len()));
+            let pad_status = " ".repeat(max_status_width.saturating_sub(status.len()));
+            println!(
+                "  {}{} — {} {} {} {} {}",
+                name.white(),
+                pad_name,
+                ref_name.magenta(),
+                pad_ref,
+                colorize_status(status),
+                pad_status,
+                format!("{} [{}]", date, url).dimmed()
+            );
         }
     }
 }
