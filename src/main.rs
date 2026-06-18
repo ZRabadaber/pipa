@@ -1,0 +1,183 @@
+use chrono::{DateTime, Local, Utc};
+use colored::*;
+use serde::Deserialize;
+use std::env;
+
+/// Проект GitLab (упрощённая модель)
+#[derive(Deserialize, Debug)]
+#[allow(dead_code)]
+struct Project {
+    id: u64,
+    name: String,
+    #[serde(rename = "path_with_namespace")]
+    path_with_namespace: String,
+}
+
+/// Pipeline GitLab (упрощённая модель)
+#[derive(Deserialize, Debug)]
+#[allow(dead_code)]
+struct Pipeline {
+    id: u64,
+    status: String,
+    #[serde(rename = "web_url")]
+    web_url: String,
+    #[serde(rename = "created_at")]
+    created_at: String,
+    #[serde(rename = "updated_at")]
+    updated_at: DateTime<Utc>,
+}
+
+/// Клиент для работы с GitLab API
+struct GitLabClient {
+    host: String,
+    token: String,
+    client: reqwest::Client,
+}
+
+impl GitLabClient {
+    fn new(host: String, token: String) -> Self {
+        Self {
+            host,
+            token,
+            client: reqwest::Client::new(),
+        }
+    }
+
+    /// Возвращает базовый URL API
+    fn api_base(&self) -> String {
+        format!("https://{}/api/v4", self.host)
+    }
+
+    /// Выполняет GET-запрос к API и десериализует ответ
+    async fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, String> {
+        let url = format!("{}{}", self.api_base(), path);
+        let resp = self
+            .client
+            .get(&url)
+            .header("PRIVATE-TOKEN", &self.token)
+            .send()
+            .await
+            .map_err(|e| format!("Ошибка запроса {}: {}", url, e))?;
+
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Ошибка {} при запросе {}: {}",
+                resp.status().as_u16(),
+                url,
+                resp.text().await.unwrap_or_default()
+            ));
+        }
+
+        resp.json::<T>()
+            .await
+            .map_err(|e| format!("Ошибка десериализации {}: {}", url, e))
+    }
+
+    /// Получить список всех проектов
+    async fn get_all_projects(&self) -> Result<Vec<Project>, String> {
+        let mut all_projects = Vec::new();
+        let mut page = 1u32;
+        loop {
+            let path = format!("/projects?per_page=100&page={}&membership=true", page);
+            let projects: Vec<Project> = self.get(&path).await?;
+            if projects.is_empty() {
+                break;
+            }
+            all_projects.extend(projects);
+            page += 1;
+        }
+        Ok(all_projects)
+    }
+
+    /// Получить последний pipeline для проекта (если есть)
+    async fn get_latest_pipeline(&self, project_id: u64) -> Result<Option<Pipeline>, String> {
+        let path = format!(
+            "/projects/{}/pipelines?per_page=1&order_by=id&sort=desc",
+            project_id
+        );
+        let pipelines: Vec<Pipeline> = self.get(&path).await?;
+        Ok(pipelines.into_iter().next())
+    }
+}
+
+/// Разукрашивает статус pipeline в зависимости от значения
+fn colorize_status(status: &str) -> ColoredString {
+    match status {
+        "success" | "passed" => status.green().bold(),
+        "failed" => status.red().bold(),
+        "running" | "pending" => status.yellow().bold(),
+        "canceled" | "cancelled" | "skipped" => status.dimmed(),
+        _ => status.white().bold(),
+    }
+}
+
+/// Форматирует дату в dd/mm/yyyy hh:MM:ss
+fn format_date(dt: &DateTime<Utc>) -> String {
+    dt.with_timezone(&Local)
+        .format("%d/%m/%Y %H:%M:%S")
+        .to_string()
+}
+
+#[tokio::main]
+async fn main() {
+    // Загружаем переменные из .env
+    dotenvy::dotenv().ok();
+
+    let host = env::var("GITLAB_HOST").unwrap_or_else(|_| {
+        eprintln!("{}", "Не задана переменная GITLAB_HOST в .env".red());
+        std::process::exit(1);
+    });
+
+    let token = env::var("GITLAB_TOKEN").unwrap_or_else(|_| {
+        eprintln!("{}", "Не задана переменная GITLAB_TOKEN в .env".red());
+        std::process::exit(1);
+    });
+
+    let client = GitLabClient::new(host, token);
+
+    // Этап 1: получаем все проекты
+    println!("{}", "=== Получение списка проектов ===".cyan().bold());
+    let projects = match client.get_all_projects().await {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{} {}", "Ошибка получения проектов:".red(), e);
+            std::process::exit(1);
+        }
+    };
+
+    println!(
+        "{} Найдено проектов: {}\n",
+        "→".green(),
+        projects.len()
+    );
+
+    // Этап 2: по каждому проекту получаем последний pipeline
+    println!(
+        "{}",
+        "=== Состояние последних пайплайнов ===".cyan().bold()
+    );
+
+    for project in &projects {
+        match client.get_latest_pipeline(project.id).await {
+            Ok(Some(pipeline)) => {
+                let status = colorize_status(&pipeline.status);
+                println!(
+                    "  {} — {} ({}) {} {}",
+                    project.path_with_namespace.white(),
+                    status,
+                    pipeline.status,
+                    format_date(&pipeline.updated_at).dimmed(),
+                    format!("[{}]", pipeline.web_url).dimmed()
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                println!(
+                    "  {} — {}",
+                    project.path_with_namespace.white(),
+                    format!("ошибка: {}", e).red()
+                );
+            }
+        }
+    }
+}
