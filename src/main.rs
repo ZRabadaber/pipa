@@ -120,8 +120,12 @@ fn format_date(dt: &DateTime<Utc>) -> String {
 
 #[tokio::main]
 async fn main() {
-    // Загружаем переменные из .env
-    dotenvy::dotenv().ok();
+    // Загружаем переменные из .env (рядом с исполняемым файлом)
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_default();
+    dotenvy::from_path(exe_dir.join(".env")).ok();
 
     let host = env::var("GITLAB_HOST").unwrap_or_else(|_| {
         eprintln!("{}", "Не задана переменная GITLAB_HOST в .env".red());
